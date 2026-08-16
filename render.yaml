@@ -1,0 +1,12 @@
+# Render 部署配置（一键部署）
+services:
+  - type: web
+    name: turtlechat
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 20

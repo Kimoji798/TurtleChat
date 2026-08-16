@@ -50,7 +50,13 @@ npm run dev
 
 聊天龟需要一个支持 Node.js 和 WebSocket 的主机，例如：
 
-- **Render / Railway**：直接部署 Node 项目，启动命令 `npm start`，即可获得 HTTPS 域名（手机安装 PWA 需要 HTTPS）
+- **Render（推荐）**：点击下方按钮，用 GitHub 账号登录后一键部署，免费获得 HTTPS 域名（手机安装 PWA 需要 HTTPS）：
+
+  [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Kimoji798/TurtleChat)
+
+  > 免费版 15 分钟无人访问会休眠，下次访问约 1 分钟自动唤醒；聊天记录保存在免费版的临时磁盘上，重新部署时可能清空。
+
+- **Railway**：直接部署 Node 项目，启动命令 `npm start`
 - **自有服务器**：`npm install --omit=dev` 后用 PM2 等工具运行 `npm start`，再配 Nginx 反代（需开启 WebSocket 升级）
 - **宝塔面板**：创建 Node 项目，运行 `node server/index.js`，域名反代时开启 WebSocket
 
