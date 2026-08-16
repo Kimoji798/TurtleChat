@@ -1,0 +1,112 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const DATA_DIR = process.env.DATA_DIR ? process.env.DATA_DIR : join(ROOT, 'data');
+const DATA_FILE = join(DATA_DIR, 'chat.json');
+const MAX_HISTORY = 200;
+const MAX_ROOMS = 60;
+
+function now() {
+  return Date.now();
+}
+
+function sanitizeName(raw) {
+  return String(raw || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 20);
+}
+
+function slugify(name) {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return slug || 'room';
+}
+
+export class ChatStore {
+  constructor() {
+    mkdirSync(DATA_DIR, { recursive: true });
+    this.rooms = [];
+    this.messages = new Map();
+    this._saveTimer = null;
+    this._load();
+    if (this.rooms.length === 0) {
+      this.createRoom('大厅');
+    }
+  }
+
+  _load() {
+    try {
+      const data = JSON.parse(readFileSync(DATA_FILE, 'utf8'));
+      this.rooms = Array.isArray(data.rooms) ? data.rooms : [];
+      const msgs = data.messages || {};
+      for (const [roomId, list] of Object.entries(msgs)) {
+        this.messages.set(roomId, Array.isArray(list) ? list : []);
+      }
+    } catch {
+      this.rooms = [];
+      this.messages = new Map();
+    }
+  }
+
+  _scheduleSave() {
+    clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => this.save(), 300);
+    this._saveTimer.unref?.();
+  }
+
+  save() {
+    clearTimeout(this._saveTimer);
+    const payload = {
+      rooms: this.rooms,
+      messages: Object.fromEntries(this.messages),
+    };
+    const tmp = `${DATA_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify(payload));
+    renameSync(tmp, DATA_FILE);
+  }
+
+  listRooms() {
+    return this.rooms.map((room) => ({ ...room }));
+  }
+
+  getRoom(id) {
+    return this.rooms.find((room) => room.id === id) || null;
+  }
+
+  createRoom(name) {
+    const clean = sanitizeName(name);
+    if (!clean) return null;
+    const base = slugify(clean);
+    let id = base;
+    let n = 1;
+    while (this.rooms.some((room) => room.id === id)) {
+      id = `${base}-${++n}`;
+    }
+    const room = { id, name: clean, createdAt: now() };
+    this.rooms.unshift(room);
+    if (this.rooms.length > MAX_ROOMS) this.rooms.length = MAX_ROOMS;
+    this._scheduleSave();
+    return room;
+  }
+
+  history(roomId, limit = 50) {
+    const list = this.messages.get(roomId) || [];
+    return list.slice(-Math.min(limit, MAX_HISTORY));
+  }
+
+  addMessage(roomId, message) {
+    const list = this.messages.get(roomId) || [];
+    list.push({ ...message, id: randomUUID() });
+    if (list.length > MAX_HISTORY) list.splice(0, list.length - MAX_HISTORY);
+    this.messages.set(roomId, list);
+    this._scheduleSave();
+    return list[list.length - 1];
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "turtlechat",
+  "version": "1.0.0",
+  "description": "聊天龟 —— 轻量在线聊天室，支持安装到主屏幕（PWA）",
+  "main": "server/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "icons": "node tools/make-icons.mjs",
+    "test": "node tools/smoke-test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "sharp": "^0.34.3"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

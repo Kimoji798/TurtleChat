@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>聊天龟</title>
+  <meta name="description" content="聊天龟 —— 轻快的在线聊天室，支持安装到主屏幕">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="聊天龟">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/icon-180.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="conn-banner" class="conn-banner" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+  <div id="overlay" class="overlay" hidden></div>
+
+  <!-- 登录 -->
+  <main id="view-login" class="view view-login" hidden>
+    <div class="login-card">
+      <img class="login-logo" src="/icons/icon-192.png" alt="聊天龟图标" width="96" height="96">
+      <h1 class="login-title">聊天龟</h1>
+      <p class="login-sub">轻快的在线聊天室，随叫随聊</p>
+      <form id="login-form" autocomplete="off">
+        <label class="field-label" for="nickname">给自己起个昵称</label>
+        <input id="nickname" maxlength="20" placeholder="例如：小海龟" required>
+        <label class="field-label">挑一个颜色</label>
+        <div id="avatar-picker" class="avatar-picker"></div>
+        <button type="submit" class="btn btn-primary btn-block">进入聊天室</button>
+      </form>
+      <p class="login-tip">小提示：可以用浏览器菜单里的「添加到主屏幕」，把聊天龟装到手机上。</p>
+    </div>
+  </main>
+
+  <!-- 房间列表 -->
+  <main id="view-rooms" class="view" hidden>
+    <header class="app-header">
+      <div class="header-left">
+        <img class="header-logo" src="/icons/favicon.png" alt="" width="36" height="36">
+        <div class="header-titles">
+          <h1>聊天龟</h1>
+          <p id="me-line" class="header-sub"></p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-install" class="btn btn-small" hidden>安装应用</button>
+        <button id="btn-logout" class="btn-ghost" title="退出登录">退出</button>
+      </div>
+    </header>
+    <section class="rooms-panel">
+      <form id="create-room-form" class="create-room" autocomplete="off">
+        <input id="new-room-name" maxlength="20" placeholder="创建新聊天室…" enterkeyhint="go">
+        <button type="submit" class="btn btn-primary">创建</button>
+      </form>
+      <div id="room-list" class="room-list"></div>
+    </section>
+  </main>
+
+  <!-- 聊天室 -->
+  <main id="view-chat" class="view view-chat" hidden>
+    <header class="app-header chat-header">
+      <button id="btn-back" class="icon-btn back-btn" title="返回房间列表">‹</button>
+      <div class="header-center">
+        <h1 id="room-title">聊天室</h1>
+        <p id="room-sub" class="header-sub">0 人在线</p>
+      </div>
+      <button id="btn-users" class="icon-btn" title="在线成员">👥</button>
+      <button id="btn-bell" class="icon-btn" title="新消息通知">🔔</button>
+    </header>
+    <div class="chat-body">
+      <div class="chat-inner">
+        <div id="messages" class="messages"></div>
+        <div id="typing-indicator" class="typing-indicator" hidden></div>
+        <div id="emoji-bar" class="emoji-bar" hidden></div>
+        <form id="message-form" class="message-form" autocomplete="off">
+          <button type="button" id="btn-emoji" class="icon-btn" title="表情">🙂</button>
+          <input id="message-input" maxlength="1000" placeholder="说点什么…" enterkeyhint="send" autocomplete="off">
+          <button type="submit" class="send-btn">发送</button>
+        </form>
+      </div>
+      <aside id="users-panel" class="users-panel" hidden>
+        <h2 class="users-title">在线成员</h2>
+        <ul id="users-list" class="users-list"></ul>
+      </aside>
+    </div>
+    <button id="btn-scroll-bottom" class="scroll-bottom" hidden>↓ 新消息</button>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
