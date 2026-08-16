@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { ChatStore } from './store.js';
 
@@ -13,6 +14,7 @@ const MAX_TEXT = 1000;
 const MAX_NAME = 20;
 const FLOOD_LIMIT = 10;
 const FLOOD_WINDOW = 3000;
+const UID_RE = /^u_[A-Za-z0-9_-]{8,64}$/;
 
 const store = new ChatStore();
 
@@ -54,8 +56,8 @@ const server = createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ server, path: '/ws' });
-const clients = new Map();
-const roomClients = new Map();
+const clients = new Map();      // ws -> meta
+const roomClients = new Map();  // roomId -> Set<ws>
 const COLORS = [
   '#0f766e', '#2563eb', '#7c3aed', '#db2777', '#dc2626',
   '#ea580c', '#ca8a04', '#16a34a', '#0891b2', '#4f46e5', '#be185d', '#52525b',
@@ -82,16 +84,67 @@ function send(ws, payload) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
 }
 
+function onlineUidSet() {
+  const set = new Set();
+  for (const meta of clients.values()) if (meta.id) set.add(meta.id);
+  return set;
+}
+
+function onlineUsersPayload() {
+  const seen = new Set();
+  const users = [];
+  for (const meta of clients.values()) {
+    if (meta.id && meta.name && !seen.has(meta.id)) {
+      seen.add(meta.id);
+      users.push({ id: meta.id, name: meta.name, color: meta.color });
+    }
+  }
+  return users;
+}
+
+function broadcastUsers() {
+  const payload = { type: 'users', users: onlineUsersPayload() };
+  for (const ws of clients.keys()) send(ws, payload);
+}
+
+function userConnections(uid) {
+  const list = [];
+  for (const [ws, meta] of clients) if (meta.id === uid) list.push(ws);
+  return list;
+}
+
+function anyViewingDm(uid, peerUid) {
+  for (const meta of clients.values()) {
+    if (meta.id === uid && meta.dmPeer === peerUid) return true;
+  }
+  return false;
+}
+
 function clientCount(roomId) {
-  return roomClients.get(roomId)?.size || 0;
+  const set = roomClients.get(roomId);
+  if (!set) return 0;
+  const ids = new Set();
+  for (const ws of set) {
+    const meta = clients.get(ws);
+    if (meta?.id) ids.add(meta.id);
+  }
+  return ids.size;
 }
 
 function roomsPayload() {
-  return store.listRooms().map((room) => ({
-    id: room.id,
-    name: room.name,
-    count: clientCount(room.id),
-  }));
+  return store.listRooms().map((room) => {
+    const last = store.lastMessage(room.id);
+    return {
+      id: room.id,
+      name: room.name,
+      count: clientCount(room.id),
+      last: last ? { text: last.text, time: last.time, user: last.user?.name || '' } : null,
+    };
+  });
+}
+
+function dmsPayload(uid) {
+  return store.listConversations(uid, onlineUidSet());
 }
 
 function usersIn(roomId) {
@@ -101,9 +154,9 @@ function usersIn(roomId) {
   if (set) {
     for (const ws of set) {
       const meta = clients.get(ws);
-      if (meta && meta.name && !seen.has(meta.name)) {
-        seen.add(meta.name);
-        users.push({ name: meta.name, color: meta.color });
+      if (meta && meta.id && meta.name && !seen.has(meta.id)) {
+        seen.add(meta.id);
+        users.push({ id: meta.id, name: meta.name, color: meta.color });
       }
     }
   }
@@ -123,12 +176,30 @@ function broadcastRooms() {
   for (const ws of clients.keys()) send(ws, payload);
 }
 
+let roomsBroadcastTimer = null;
+function scheduleRoomsBroadcast() {
+  if (roomsBroadcastTimer) return;
+  roomsBroadcastTimer = setTimeout(() => {
+    roomsBroadcastTimer = null;
+    broadcastRooms();
+  }, 700);
+}
+
 function systemMessage(roomId, text, except) {
   broadcast(roomId, { type: 'system', room: roomId, text, time: Date.now() }, except);
 }
 
 function presenceUpdate(roomId) {
   broadcast(roomId, { type: 'presence', room: roomId, users: usersIn(roomId) });
+}
+
+function sameUidInRoom(roomId, uid, exceptWs) {
+  const set = roomClients.get(roomId);
+  if (!set) return false;
+  for (const ws of set) {
+    if (ws !== exceptWs && clients.get(ws)?.id === uid) return true;
+  }
+  return false;
 }
 
 function leaveRoom(ws, meta, reason) {
@@ -140,29 +211,78 @@ function leaveRoom(ws, meta, reason) {
     set.delete(ws);
     if (set.size === 0) roomClients.delete(roomId);
   }
-  if (meta.name) {
+  if (meta.id && meta.name && !sameUidInRoom(roomId, meta.id, ws)) {
     systemMessage(roomId, `${meta.name} ${reason}`, ws);
     presenceUpdate(roomId);
     broadcastRooms();
   }
 }
 
+function pushDmsTo(uid) {
+  for (const ws of userConnections(uid)) send(ws, { type: 'dms', dms: dmsPayload(uid) });
+}
+
+function pushDmsForPeersOf(uid) {
+  const touched = new Set();
+  for (const [ownerUid, perUser] of Object.entries(store.conversations)) {
+    if (ownerUid !== uid && perUser[uid]) touched.add(ownerUid);
+  }
+  for (const [ws, meta] of clients) {
+    if (meta.id && touched.has(meta.id)) send(ws, { type: 'dms', dms: dmsPayload(meta.id) });
+  }
+}
+
+function floodCheck(meta, ws) {
+  const t = Date.now();
+  meta.stamps = meta.stamps.filter((s) => t - s < FLOOD_WINDOW);
+  if (meta.stamps.length >= FLOOD_LIMIT) {
+    send(ws, { type: 'error', text: '发送太快了，请稍等几秒' });
+    return false;
+  }
+  meta.stamps.push(t);
+  return true;
+}
+
+/* ---------- 协议处理 ---------- */
+
 function handleHello(ws, meta, msg) {
   const name = cleanText(msg.name, MAX_NAME);
   if (!name) return send(ws, { type: 'error', text: '昵称不能为空' });
+  let id = cleanText(msg.id, 64);
+  if (!UID_RE.test(id)) id = `u_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  meta.id = id;
   meta.name = name;
   meta.color = COLORS.includes(msg.color) ? msg.color : pickColor(name);
-  send(ws, { type: 'welcome', you: { name: meta.name, color: meta.color }, rooms: roomsPayload() });
+  store.upsertUser(id, name, meta.color);
+  send(ws, {
+    type: 'welcome',
+    you: { id, name: meta.name, color: meta.color },
+    rooms: roomsPayload(),
+    dms: dmsPayload(id),
+    users: onlineUsersPayload(),
+  });
+  broadcastUsers();
+  pushDmsForPeersOf(id);
 }
 
 function handleJoin(ws, meta, msg) {
-  if (!meta.name) return send(ws, { type: 'error', text: '请先设置昵称' });
+  if (!meta.id) return send(ws, { type: 'error', text: '请先设置昵称' });
   const room = store.getRoom(cleanText(msg.room, 40));
   if (!room) return send(ws, { type: 'error', text: '房间不存在，请刷新房间列表' });
-  if (meta.roomId === room.id) return;
+  if (meta.roomId === room.id) {
+    send(ws, {
+      type: 'joined',
+      room: { id: room.id, name: room.name },
+      history: store.history(room.id, 50),
+      users: usersIn(room.id),
+    });
+    return;
+  }
+  meta.dmPeer = null;
   leaveRoom(ws, meta, '离开了聊天室');
   meta.roomId = room.id;
   if (!roomClients.has(room.id)) roomClients.set(room.id, new Set());
+  const firstIn = !sameUidInRoom(room.id, meta.id, ws);
   roomClients.get(room.id).add(ws);
   send(ws, {
     type: 'joined',
@@ -170,39 +290,94 @@ function handleJoin(ws, meta, msg) {
     history: store.history(room.id, 50),
     users: usersIn(room.id),
   });
-  systemMessage(room.id, `${meta.name} 加入了聊天室`, ws);
+  if (firstIn) systemMessage(room.id, `${meta.name} 加入了聊天室`, ws);
   presenceUpdate(room.id);
   broadcastRooms();
   log(`${meta.name} 加入房间「${room.name}」`);
 }
 
 function handleMessage(ws, meta, msg) {
+  if (!meta.id) return send(ws, { type: 'error', text: '请先设置昵称' });
   if (!meta.roomId) return send(ws, { type: 'error', text: '请先加入房间' });
   const text = cleanText(msg.text, MAX_TEXT);
   if (!text) return send(ws, { type: 'error', text: '消息不能为空' });
-  const t = Date.now();
-  meta.stamps = meta.stamps.filter((s) => t - s < FLOOD_WINDOW);
-  if (meta.stamps.length >= FLOOD_LIMIT) {
-    return send(ws, { type: 'error', text: '发送太快了，请稍等几秒' });
-  }
-  meta.stamps.push(t);
+  if (!floodCheck(meta, ws)) return;
   const stored = store.addMessage(meta.roomId, {
     room: meta.roomId,
     type: 'message',
-    user: { name: meta.name, color: meta.color },
+    user: { id: meta.id, name: meta.name, color: meta.color },
     text,
-    time: t,
+    time: Date.now(),
   });
   broadcast(meta.roomId, { type: 'message', message: stored });
+  scheduleRoomsBroadcast();
 }
 
 function handleCreateRoom(ws, meta, msg) {
-  if (!meta.name) return send(ws, { type: 'error', text: '请先设置昵称' });
+  if (!meta.id) return send(ws, { type: 'error', text: '请先设置昵称' });
   const room = store.createRoom(msg.name);
   if (!room) return send(ws, { type: 'error', text: '房间名不能为空' });
   send(ws, { type: 'roomCreated', room: { id: room.id, name: room.name } });
   broadcastRooms();
   log(`${meta.name} 创建了房间「${room.name}」`);
+}
+
+function handleDmStart(ws, meta, msg) {
+  if (!meta.id) return send(ws, { type: 'error', text: '请先设置昵称' });
+  const target = cleanText(msg.to, 64);
+  if (!UID_RE.test(target)) return send(ws, { type: 'error', text: '对方信息无效' });
+  if (target === meta.id) return send(ws, { type: 'error', text: '不能和自己私聊' });
+  const peer = store.getUser(target);
+  if (!peer) return send(ws, { type: 'error', text: '对方还没有登录过聊天龟' });
+  meta.dmPeer = target;
+  store.markDmRead(meta.id, target);
+  send(ws, {
+    type: 'dmStarted',
+    peer: { ...peer, online: onlineUidSet().has(target) },
+    history: store.dmHistory(meta.id, target, 50),
+  });
+  pushDmsTo(meta.id);
+}
+
+function handleDmMessage(ws, meta, msg) {
+  if (!meta.id) return send(ws, { type: 'error', text: '请先设置昵称' });
+  if (!meta.dmPeer) return send(ws, { type: 'error', text: '请先打开私聊' });
+  const text = cleanText(msg.text, MAX_TEXT);
+  if (!text) return send(ws, { type: 'error', text: '消息不能为空' });
+  if (!floodCheck(meta, ws)) return;
+  const peerUid = meta.dmPeer;
+  const stored = store.addDmMessage(meta.id, peerUid, {
+    type: 'dm',
+    user: { id: meta.id, name: meta.name, color: meta.color },
+    text,
+    time: Date.now(),
+  });
+  const payload = { type: 'dmMessage', message: stored };
+  const delivered = new Set();
+  for (const [conn, connMeta] of clients) {
+    if ((connMeta.id === meta.id || connMeta.id === peerUid) && !delivered.has(conn)) {
+      delivered.add(conn);
+      send(conn, payload);
+    }
+  }
+  if (!anyViewingDm(peerUid, meta.id)) store.incrementUnread(peerUid, meta.id);
+  pushDmsTo(meta.id);
+  pushDmsTo(peerUid);
+}
+
+function handleDmTyping(ws, meta, msg) {
+  if (!meta.id || !meta.dmPeer) return;
+  const payload = { type: 'dmTyping', user: { id: meta.id, name: meta.name, color: meta.color }, on: !!msg.on };
+  for (const conn of userConnections(meta.dmPeer)) {
+    if (conn !== ws) send(conn, payload);
+  }
+}
+
+function handleDmClose(ws, meta) {
+  if (meta.dmPeer) {
+    meta.dmPeer = null;
+    pushDmsTo(meta.id);
+  }
 }
 
 function handleLeave(ws, meta) {
@@ -211,11 +386,11 @@ function handleLeave(ws, meta) {
 
 function handleTyping(ws, meta, msg) {
   if (!meta.roomId) return;
-  broadcast(meta.roomId, { type: 'typing', user: { name: meta.name, color: meta.color }, on: !!msg.on }, ws);
+  broadcast(meta.roomId, { type: 'typing', user: { id: meta.id, name: meta.name, color: meta.color }, on: !!msg.on }, ws);
 }
 
 wss.on('connection', (ws) => {
-  const meta = { name: null, color: null, roomId: null, stamps: [] };
+  const meta = { id: null, name: null, color: null, roomId: null, dmPeer: null, stamps: [] };
   clients.set(ws, meta);
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
@@ -235,7 +410,11 @@ wss.on('connection', (ws) => {
       case 'message': return handleMessage(ws, meta, msg);
       case 'typing': return handleTyping(ws, meta, msg);
       case 'createRoom': return handleCreateRoom(ws, meta, msg);
-      case 'leave': return handleLeave(ws, meta, msg);
+      case 'leave': return handleLeave(ws, meta);
+      case 'dmStart': return handleDmStart(ws, meta, msg);
+      case 'dmMessage': return handleDmMessage(ws, meta, msg);
+      case 'dmTyping': return handleDmTyping(ws, meta, msg);
+      case 'dmClose': return handleDmClose(ws, meta);
       case 'ping': return send(ws, { type: 'pong' });
     }
   });
@@ -243,6 +422,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     leaveRoom(ws, meta, '离开了聊天室');
     clients.delete(ws);
+    broadcastUsers();
     log(`连接断开，当前在线 ${clients.size} 人`);
   });
 
@@ -275,4 +455,3 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-

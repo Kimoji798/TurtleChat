@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>聊天龟</title>
-  <meta name="description" content="聊天龟 —— 轻快的在线聊天室，支持安装到主屏幕">
+  <meta name="description" content="聊天龟 —— 轻快的在线聊天室与私聊，支持安装到主屏幕">
   <meta name="theme-color" content="#0f766e">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -25,19 +25,19 @@
     <div class="login-card">
       <img class="login-logo" src="/icons/icon-192.png" alt="聊天龟图标" width="96" height="96">
       <h1 class="login-title">聊天龟</h1>
-      <p class="login-sub">轻快的在线聊天室，随叫随聊</p>
+      <p class="login-sub">聊天室 + 私聊，随叫随聊</p>
       <form id="login-form" autocomplete="off">
         <label class="field-label" for="nickname">给自己起个昵称</label>
         <input id="nickname" maxlength="20" placeholder="例如：小海龟" required>
         <label class="field-label">挑一个颜色</label>
         <div id="avatar-picker" class="avatar-picker"></div>
-        <button type="submit" class="btn btn-primary btn-block">进入聊天室</button>
+        <button type="submit" class="btn btn-primary btn-block">进入聊天龟</button>
       </form>
       <p class="login-tip">小提示：可以用浏览器菜单里的「添加到主屏幕」，把聊天龟装到手机上。</p>
     </div>
   </main>
 
-  <!-- 房间列表 -->
+  <!-- 首页：聊天室 / 私聊 / 在线用户 -->
   <main id="view-rooms" class="view" hidden>
     <header class="app-header">
       <div class="header-left">
@@ -57,14 +57,20 @@
         <input id="new-room-name" maxlength="20" placeholder="创建新聊天室…" enterkeyhint="go">
         <button type="submit" class="btn btn-primary">创建</button>
       </form>
+      <h2 class="section-title">聊天室</h2>
       <div id="room-list" class="room-list"></div>
+      <h2 class="section-title">私聊</h2>
+      <div id="dm-list" class="dm-list"></div>
+      <h2 class="section-title">在线用户</h2>
+      <p class="section-tip">点击在线用户，直接发起私聊</p>
+      <div id="user-list" class="user-list"></div>
     </section>
   </main>
 
-  <!-- 聊天室 -->
+  <!-- 聊天视图（聊天室 / 私聊共用） -->
   <main id="view-chat" class="view view-chat" hidden>
     <header class="app-header chat-header">
-      <button id="btn-back" class="icon-btn back-btn" title="返回房间列表">‹</button>
+      <button id="btn-back" class="icon-btn back-btn" title="返回">‹</button>
       <div class="header-center">
         <h1 id="room-title">聊天室</h1>
         <p id="room-sub" class="header-sub">0 人在线</p>
@@ -85,6 +91,7 @@
       </div>
       <aside id="users-panel" class="users-panel" hidden>
         <h2 class="users-title">在线成员</h2>
+        <p class="section-tip">点击成员可发起私聊</p>
         <ul id="users-list" class="users-list"></ul>
       </aside>
     </div>

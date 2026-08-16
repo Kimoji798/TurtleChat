@@ -29,11 +29,17 @@ function slugify(name) {
   return slug || 'room';
 }
 
+function dmKey(a, b) {
+  return `dm:${[a, b].sort().join(':')}`;
+}
+
 export class ChatStore {
   constructor() {
     mkdirSync(DATA_DIR, { recursive: true });
     this.rooms = [];
     this.messages = new Map();
+    this.users = new Map();          // uid -> {id, name, color, lastSeen}
+    this.conversations = {};         // uid -> { peerUid -> {lastAt, unread} }
     this._saveTimer = null;
     this._load();
     if (this.rooms.length === 0) {
@@ -49,9 +55,18 @@ export class ChatStore {
       for (const [roomId, list] of Object.entries(msgs)) {
         this.messages.set(roomId, Array.isArray(list) ? list : []);
       }
+      const users = data.users || {};
+      for (const [uid, user] of Object.entries(users)) {
+        if (user && typeof user === 'object') {
+          this.users.set(uid, { id: uid, name: user.name, color: user.color, lastSeen: user.lastSeen || 0 });
+        }
+      }
+      this.conversations = data.conversations && typeof data.conversations === 'object' ? data.conversations : {};
     } catch {
       this.rooms = [];
       this.messages = new Map();
+      this.users = new Map();
+      this.conversations = {};
     }
   }
 
@@ -66,11 +81,15 @@ export class ChatStore {
     const payload = {
       rooms: this.rooms,
       messages: Object.fromEntries(this.messages),
+      users: Object.fromEntries(this.users),
+      conversations: this.conversations,
     };
     const tmp = `${DATA_FILE}.tmp`;
     writeFileSync(tmp, JSON.stringify(payload));
     renameSync(tmp, DATA_FILE);
   }
+
+  /* ---------- 房间 ---------- */
 
   listRooms() {
     return this.rooms.map((room) => ({ ...room }));
@@ -101,6 +120,11 @@ export class ChatStore {
     return list.slice(-Math.min(limit, MAX_HISTORY));
   }
 
+  lastMessage(roomId) {
+    const list = this.messages.get(roomId) || [];
+    return list[list.length - 1] || null;
+  }
+
   addMessage(roomId, message) {
     const list = this.messages.get(roomId) || [];
     list.push({ ...message, id: randomUUID() });
@@ -108,5 +132,80 @@ export class ChatStore {
     this.messages.set(roomId, list);
     this._scheduleSave();
     return list[list.length - 1];
+  }
+
+  /* ---------- 用户 ---------- */
+
+  upsertUser(id, name, color) {
+    const user = this.users.get(id) || { id, lastSeen: 0 };
+    user.name = name;
+    user.color = color;
+    user.lastSeen = now();
+    this.users.set(id, user);
+    this._scheduleSave();
+    return { ...user };
+  }
+
+  getUser(id) {
+    const user = this.users.get(id);
+    return user ? { ...user } : null;
+  }
+
+  /* ---------- 私聊会话 ---------- */
+
+  _conversation(uid, peerUid) {
+    const perUser = this.conversations[uid] ?? (this.conversations[uid] = {});
+    return perUser[peerUid] ?? (perUser[peerUid] = { lastAt: 0, unread: 0 });
+  }
+
+  dmHistory(uidA, uidB, limit = 50) {
+    const list = this.messages.get(dmKey(uidA, uidB)) || [];
+    return list.slice(-Math.min(limit, MAX_HISTORY));
+  }
+
+  addDmMessage(uidA, uidB, message) {
+    const list = this.messages.get(dmKey(uidA, uidB)) || [];
+    list.push({ ...message, id: randomUUID() });
+    if (list.length > MAX_HISTORY) list.splice(0, list.length - MAX_HISTORY);
+    this.messages.set(dmKey(uidA, uidB), list);
+    const ts = message.time;
+    for (const uid of [uidA, uidB]) {
+      const peerUid = uid === uidA ? uidB : uidA;
+      const conv = this._conversation(uid, peerUid);
+      conv.lastAt = ts;
+    }
+    this._scheduleSave();
+    return list[list.length - 1];
+  }
+
+  incrementUnread(uid, peerUid) {
+    const conv = this._conversation(uid, peerUid);
+    conv.unread = (conv.unread || 0) + 1;
+    this._scheduleSave();
+  }
+
+  markDmRead(uid, peerUid) {
+    const perUser = this.conversations[uid];
+    if (!perUser || !perUser[peerUid]) return;
+    if (perUser[peerUid].unread) {
+      perUser[peerUid].unread = 0;
+      this._scheduleSave();
+    }
+  }
+
+  listConversations(uid, onlineUids) {
+    const perUser = this.conversations[uid] || {};
+    return Object.entries(perUser)
+      .map(([peerUid, conv]) => {
+        const peer = this.getUser(peerUid) || { id: peerUid, name: '未知用户', color: '#52525b' };
+        const list = this.messages.get(dmKey(uid, peerUid)) || [];
+        return {
+          peer: { ...peer, online: onlineUids.has(peerUid) },
+          last: list[list.length - 1] || null,
+          unread: conv.unread || 0,
+          lastAt: conv.lastAt || 0,
+        };
+      })
+      .sort((a, b) => b.lastAt - a.lastAt);
   }
 }

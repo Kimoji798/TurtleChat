@@ -1,6 +1,6 @@
 'use strict';
 
-/* 聊天龟 —— 前端逻辑 */
+/* 聊天龟 —— 前端逻辑（聊天室 + 私聊） */
 
 const COLORS = [
   '#0f766e', '#2563eb', '#7c3aed', '#db2777', '#dc2626',
@@ -27,6 +27,8 @@ const els = {
   avatarPicker: $('avatar-picker'),
   meLine: $('me-line'),
   roomList: $('room-list'),
+  dmList: $('dm-list'),
+  userList: $('user-list'),
   createForm: $('create-room-form'),
   newRoomName: $('new-room-name'),
   btnLogout: $('btn-logout'),
@@ -50,10 +52,14 @@ const els = {
 const state = {
   ws: null,
   welcomed: false,
-  me: null,
-  room: null,
+  me: null,          // {id, name, color}
+  mode: null,        // 'room' | 'dm' | null（首页）
+  room: null,        // 当前所在 / 最近加入的房间
+  dmPeer: null,      // {id, name, color, online}
   rooms: [],
+  dms: [],
   users: [],
+  roomUsers: [],
   pendingRoom: null,
   typing: new Map(),
   lastMsg: null,
@@ -61,6 +67,7 @@ const state = {
   reconnects: 0,
   reconnectTimer: null,
   manualClose: false,
+  uid: localStorage.getItem('tc.uid') || '',
   notify: localStorage.getItem('tc.notify') === '1',
   savedName: localStorage.getItem('tc.name') || '',
   colorIdx: Math.min(Number(localStorage.getItem('tc.color')) || 0, COLORS.length - 1),
@@ -130,10 +137,33 @@ function firstChar(name) {
   return [...String(name || '?')][0] || '?';
 }
 
+function sameUser(a, b) {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  return a.name === b.name;
+}
+
 function showView(name) {
   els.viewLogin.hidden = name !== 'login';
   els.viewRooms.hidden = name !== 'rooms';
   els.viewChat.hidden = name !== 'chat';
+}
+
+function updateMeLine() {
+  if (state.me) els.meLine.textContent = `你好，${state.me.name}`;
+}
+
+function ensureUid() {
+  if (!state.uid) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+    const rand = new Uint32Array(24);
+    crypto.getRandomValues(rand);
+    let id = 'u_';
+    for (let i = 0; i < 24; i += 1) id += chars[rand[i] % chars.length];
+    state.uid = id;
+    localStorage.setItem('tc.uid', id);
+  }
+  return state.uid;
 }
 
 /* ---------- 连接 ---------- */
@@ -141,13 +171,14 @@ function showView(name) {
 function connect() {
   clearTimeout(state.reconnectTimer);
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+  if (!state.me) return;
   setConn('connecting');
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   state.ws = ws;
 
   ws.addEventListener('open', () => {
-    sendWs({ type: 'hello', name: state.me.name, color: state.me.color });
+    sendWs({ type: 'hello', name: state.me.name, color: state.me.color, id: ensureUid() });
   });
 
   ws.addEventListener('message', (event) => {
@@ -175,57 +206,114 @@ function handle(payload) {
       state.reconnects = 0;
       setConn('online');
       state.me = payload.you;
-      els.meLine.textContent = `你好，${state.me.name}`;
+      updateMeLine();
       renderRooms(payload.rooms);
-      if (state.pendingRoom) {
-        const roomId = state.pendingRoom;
-        state.pendingRoom = null;
-        joinRoom(roomId);
-      }
+      renderDms(payload.dms);
+      renderOnlineUsers(payload.users);
+      const target = state.pendingRoom || state.room?.id || localStorage.getItem('tc.room') || null;
+      state.pendingRoom = null;
+      if (target) sendWs({ type: 'join', room: target });
+      if (state.mode === 'dm' && state.dmPeer) sendWs({ type: 'dmStart', to: state.dmPeer.id });
       break;
     }
     case 'rooms':
       renderRooms(payload.rooms);
       break;
     case 'joined': {
+      state.pendingRoom = null;
+      state.mode = 'room';
+      state.dmPeer = null;
       state.room = payload.room;
+      localStorage.setItem('tc.room', payload.room.id);
       els.roomTitle.textContent = payload.room.name;
-      showView('chat');
-      renderUsers(payload.users);
+      els.btnUsers.hidden = false;
+      els.messageInput.placeholder = '说点什么…';
+      renderRoomUsers(payload.users);
       renderHistory(payload.history);
+      showView('chat');
       els.messageInput.focus();
       break;
     }
     case 'message': {
       const msg = payload.message;
-      if (!state.room || msg.room !== state.room.id) break;
-      appendMessage(msg);
-      if (document.hidden) notifyMessage(msg);
+      if (state.mode === 'room' && state.room && msg.room === state.room.id) {
+        appendMessage(msg);
+      }
+      if (document.hidden) {
+        notifyMessage(`聊天龟 · ${state.room?.name || '聊天室'}`, `${msg.user?.name || ''}：${msg.text}`);
+      }
       break;
     }
     case 'system': {
-      if (!state.room || payload.room !== state.room.id) break;
-      appendSystem(payload.text);
+      if (state.mode === 'room' && state.room && payload.room === state.room.id) appendSystem(payload.text);
       break;
     }
-    case 'presence':
-      if (state.room && payload.room === state.room.id) renderUsers(payload.users);
+    case 'presence': {
+      if (state.mode === 'room' && state.room && payload.room === state.room.id) renderRoomUsers(payload.users);
       break;
-    case 'typing':
-      if (state.room && state.me && payload.user.name !== state.me.name) showTyping(payload.user, payload.on);
+    }
+    case 'typing': {
+      if (state.mode === 'room' && state.me && !sameUser(payload.user, state.me)) showTyping(payload.user, payload.on);
       break;
+    }
     case 'roomCreated':
       joinRoom(payload.room.id);
       break;
-    case 'error':
-      if (payload.text === '房间不存在，请刷新房间列表') {
-        state.pendingRoom = null;
-        state.room = null;
-        showView('rooms');
+    case 'dmStarted': {
+      state.mode = 'dm';
+      state.dmPeer = payload.peer;
+      state.pendingRoom = null;
+      els.roomTitle.textContent = payload.peer.name;
+      els.roomSub.textContent = payload.peer.online ? '在线' : '离线';
+      els.btnUsers.hidden = true;
+      els.messageInput.placeholder = `私聊 ${payload.peer.name}…`;
+      renderHistory(payload.history);
+      showView('chat');
+      els.messageInput.focus();
+      break;
+    }
+    case 'dmMessage': {
+      const msg = payload.message;
+      const viewing =
+        state.mode === 'dm' && state.dmPeer && state.me &&
+        (sameUser(msg.user, state.dmPeer) || sameUser(msg.user, state.me));
+      if (viewing) {
+        appendMessage(msg);
+      } else if (document.hidden) {
+        notifyMessage('聊天龟 · 私聊', `${msg.user?.name || ''}：${msg.text}`);
       }
-      toast(payload.text);
+      break;
+    }
+    case 'dms':
+      renderDms(payload.dms);
+      break;
+    case 'dmTyping': {
+      if (state.mode === 'dm' && state.dmPeer && payload.user && payload.user.id === state.dmPeer.id) {
+        showTyping(payload.user, payload.on);
+      }
+      break;
+    }
+    case 'users':
+      renderOnlineUsers(payload.users);
+      break;
+    case 'error':
+      handleError(payload.text);
       break;
   }
+}
+
+function handleError(text) {
+  if (text === '房间不存在，请刷新房间列表') {
+    state.pendingRoom = null;
+    localStorage.removeItem('tc.room');
+    if (state.mode === 'room') {
+      state.mode = null;
+      state.room = null;
+      showView('rooms');
+      renderRooms(state.rooms);
+    }
+  }
+  toast(text);
 }
 
 /* ---------- 登录 ---------- */
@@ -248,27 +336,36 @@ function renderAvatarPicker() {
   });
 }
 
+function enterApp(name, color) {
+  state.me = { name, color };
+  localStorage.setItem('tc.name', name);
+  localStorage.setItem('tc.color', String(state.colorIdx));
+  state.manualClose = false;
+  updateMeLine();
+  showView('rooms');
+  connect();
+}
+
 els.loginForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const name = els.nickname.value.trim();
   if (!name) return toast('请先填写昵称');
-  state.me = { name, color: COLORS[state.colorIdx] };
-  localStorage.setItem('tc.name', name);
-  localStorage.setItem('tc.color', String(state.colorIdx));
-  els.meLine.textContent = `你好，${name}`;
-  state.manualClose = false;
-  showView('rooms');
-  connect();
+  enterApp(name, COLORS[state.colorIdx]);
 });
 
 els.btnLogout.addEventListener('click', () => {
   state.manualClose = true;
-  if (state.ws) state.ws.close();
+  if (state.ws) {
+    try { state.ws.close(); } catch {}
+  }
   state.ws = null;
   state.welcomed = false;
+  state.mode = null;
   state.room = null;
+  state.dmPeer = null;
   state.pendingRoom = null;
-  state.users = [];
+  state.roomUsers = [];
+  state.dms = [];
   localStorage.removeItem('tc.name');
   localStorage.removeItem('tc.room');
   els.nickname.value = '';
@@ -276,7 +373,7 @@ els.btnLogout.addEventListener('click', () => {
   els.nickname.focus();
 });
 
-/* ---------- 房间 ---------- */
+/* ---------- 聊天室 ---------- */
 
 function renderRooms(rooms) {
   state.rooms = rooms || [];
@@ -291,31 +388,37 @@ function renderRooms(rooms) {
   state.rooms.forEach((room) => {
     const card = document.createElement('button');
     card.type = 'button';
-    card.className = 'room-card' + (state.room && state.room.id === room.id ? ' current' : '');
+    card.className = 'room-card' + (state.mode === 'room' && state.room && state.room.id === room.id ? ' current' : '');
+    const main = document.createElement('span');
+    main.className = 'room-main';
     const name = document.createElement('span');
     name.className = 'room-name';
     name.textContent = room.name;
-    const meta = document.createElement('span');
-    meta.className = 'room-meta';
-    meta.textContent = room.id === '大厅' ? '公共聊天室' : '聊天室';
+    main.appendChild(name);
+    const last = document.createElement('span');
+    last.className = 'room-last';
+    last.textContent = room.last
+      ? `${room.last.user || ''}：${room.last.text}`
+      : '还没有消息，来打个招呼吧';
+    main.appendChild(last);
     const count = document.createElement('span');
     count.className = 'room-count';
     count.textContent = `${room.count} 人在线`;
-    card.append(name, meta, count);
+    card.append(main, count);
     card.addEventListener('click', () => joinRoom(room.id));
     els.roomList.appendChild(card);
   });
 }
 
 function joinRoom(roomId) {
+  if (!state.me) return;
+  if (state.mode === 'room' && state.room && state.room.id === roomId) return;
   if (!state.welcomed) {
     state.pendingRoom = roomId;
     connect();
     return;
   }
-  if (sendWs({ type: 'join', room: roomId })) {
-    localStorage.setItem('tc.room', roomId);
-  }
+  sendWs({ type: 'join', room: roomId });
 }
 
 els.createForm.addEventListener('submit', (event) => {
@@ -328,14 +431,117 @@ els.createForm.addEventListener('submit', (event) => {
 });
 
 els.btnBack.addEventListener('click', () => {
-  if (state.room) {
+  if (state.mode === 'dm') {
+    sendWs({ type: 'dmClose' });
+    state.mode = null;
+    state.dmPeer = null;
+    showView('rooms');
+    renderDms(state.dms);
+    return;
+  }
+  if (state.mode === 'room') {
     sendWs({ type: 'leave' });
+    state.mode = null;
     state.room = null;
     localStorage.removeItem('tc.room');
+    showView('rooms');
+    renderRooms(state.rooms);
   }
-  showView('rooms');
-  renderRooms(state.rooms);
 });
+
+/* ---------- 私聊 ---------- */
+
+function startDm(uid) {
+  if (!state.me) return;
+  if (!state.welcomed) return toast('正在连接服务器，请稍候再试');
+  sendWs({ type: 'dmStart', to: uid });
+}
+
+function renderDms(dms) {
+  state.dms = dms || [];
+  els.dmList.textContent = '';
+  if (state.dms.length === 0) {
+    const hint = document.createElement('p');
+    hint.className = 'empty-hint';
+    hint.textContent = '还没有私聊，去下面的在线用户里点一个人聊聊吧 🐢';
+    els.dmList.appendChild(hint);
+    return;
+  }
+  state.dms.forEach((conv) => {
+    const peer = conv.peer;
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className =
+      'dm-card' +
+      (state.mode === 'dm' && state.dmPeer && state.dmPeer.id === peer.id ? ' current' : '') +
+      (conv.unread > 0 ? ' has-unread' : '');
+    const wrap = document.createElement('span');
+    wrap.className = 'dm-avatar-wrap';
+    const avatar = document.createElement('span');
+    avatar.className = 'dm-avatar';
+    avatar.style.background = peer.color || '#52525b';
+    avatar.textContent = firstChar(peer.name);
+    const dot = document.createElement('i');
+    dot.className = 'online-dot' + (peer.online ? ' on' : '');
+    wrap.append(avatar, dot);
+    const main = document.createElement('span');
+    main.className = 'dm-main';
+    const name = document.createElement('span');
+    name.className = 'dm-name';
+    name.textContent = peer.name;
+    main.appendChild(name);
+    const last = document.createElement('span');
+    last.className = 'dm-last';
+    if (conv.last) {
+      const mine = state.me && sameUser(conv.last.user, state.me);
+      last.textContent = `${mine ? '我' : conv.last.user?.name || '对方'}：${conv.last.text}`;
+    } else {
+      last.textContent = '开始私聊吧';
+    }
+    main.appendChild(last);
+    card.append(wrap, main);
+    if (conv.unread > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge';
+      badge.textContent = conv.unread > 99 ? '99+' : String(conv.unread);
+      card.appendChild(badge);
+    }
+    card.addEventListener('click', () => startDm(peer.id));
+    els.dmList.appendChild(card);
+  });
+}
+
+function renderOnlineUsers(users) {
+  state.users = users || [];
+  els.userList.textContent = '';
+  if (state.users.length === 0) {
+    const hint = document.createElement('p');
+    hint.className = 'empty-hint';
+    hint.textContent = '暂时没有人在线，把链接分享给朋友一起聊吧 🐢';
+    els.userList.appendChild(hint);
+    return;
+  }
+  state.users.forEach((user) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    const self = state.me && user.id === state.me.id;
+    item.className = 'user-item' + (self ? ' self' : '');
+    const avatar = document.createElement('span');
+    avatar.className = 'msg-avatar';
+    avatar.style.background = user.color || '#52525b';
+    avatar.textContent = firstChar(user.name);
+    const name = document.createElement('span');
+    name.className = 'user-name';
+    name.textContent = user.name;
+    item.append(avatar, name);
+    const badge = document.createElement('span');
+    badge.className = 'user-badge' + (self ? '' : ' dm');
+    badge.textContent = self ? '我' : '私聊';
+    item.appendChild(badge);
+    if (!self) item.addEventListener('click', () => startDm(user.id));
+    els.userList.appendChild(item);
+  });
+}
 
 /* ---------- 消息 ---------- */
 
@@ -371,11 +577,11 @@ function renderHistory(history) {
 }
 
 function appendMessage(msg) {
-  const own = state.me && msg.user.name === state.me.name;
+  const own = sameUser(msg.user, state.me);
   const cont =
     !own &&
     state.lastMsg &&
-    state.lastMsg.user.name === msg.user.name &&
+    sameUser(state.lastMsg.user, msg.user) &&
     msg.time - state.lastMsg.time < 120000 &&
     dayKey(msg.time) === dayKey(state.lastMsg.time);
 
@@ -387,8 +593,8 @@ function appendMessage(msg) {
   if (!cont) {
     const avatar = document.createElement('div');
     avatar.className = 'msg-avatar';
-    avatar.style.background = msg.user.color;
-    avatar.textContent = firstChar(msg.user.name);
+    avatar.style.background = msg.user?.color || '#52525b';
+    avatar.textContent = firstChar(msg.user?.name);
     wrap.appendChild(avatar);
   }
 
@@ -398,7 +604,7 @@ function appendMessage(msg) {
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
     const name = document.createElement('span');
-    name.textContent = msg.user.name;
+    name.textContent = msg.user?.name || '?';
     const time = document.createElement('span');
     time.textContent = fmtTime(msg.time);
     meta.append(name, time);
@@ -460,10 +666,14 @@ els.btnScrollBottom.addEventListener('click', () => {
 els.messageForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = els.messageInput.value.trim();
-  if (!text || !state.room) return;
-  if (!sendWs({ type: 'message', text })) {
-    return toast('连接已断开，正在重连…');
+  if (!text) return;
+  let ok = false;
+  if (state.mode === 'dm') {
+    ok = sendWs({ type: 'dmMessage', text });
+  } else if (state.mode === 'room' && state.room) {
+    ok = sendWs({ type: 'message', text });
   }
+  if (!ok) return toast('连接已断开，正在重连…');
   els.messageInput.value = '';
   sendTypingOff();
   els.messageInput.focus();
@@ -475,13 +685,14 @@ let typingOffTimer = null;
 function sendTypingOff() {
   clearTimeout(typingOffTimer);
   typingOffTimer = null;
-  if (state.room) sendWs({ type: 'typing', on: false });
+  if (state.mode === 'dm') sendWs({ type: 'dmTyping', on: false });
+  else if (state.mode === 'room') sendWs({ type: 'typing', on: false });
 }
 
 els.messageInput.addEventListener('input', () => {
   const now = Date.now();
-  if (state.room && now - lastTypingAt > 1500) {
-    sendWs({ type: 'typing', on: true });
+  if ((state.mode === 'dm' || state.mode === 'room') && now - lastTypingAt > 1500) {
+    sendWs({ type: state.mode === 'dm' ? 'dmTyping' : 'typing', on: true });
     lastTypingAt = now;
   }
   clearTimeout(typingOffTimer);
@@ -489,14 +700,16 @@ els.messageInput.addEventListener('input', () => {
 });
 
 function showTyping(user, on) {
-  clearTimeout(state.typing.get(user.name));
+  const key = user.id || user.name;
+  const entry = state.typing.get(key);
+  if (entry) clearTimeout(entry.timer);
   if (on) {
-    state.typing.set(user.name, setTimeout(() => showTyping(user, false), 3500));
+    state.typing.set(key, { name: user.name, timer: setTimeout(() => showTyping(user, false), 3500) });
   } else {
-    state.typing.delete(user.name);
+    state.typing.delete(key);
   }
-  const names = [...state.typing.keys()];
-  if (names.length === 0) {
+  const entries = [...state.typing.values()];
+  if (entries.length === 0) {
     els.typingIndicator.hidden = true;
     els.typingIndicator.textContent = '';
     return;
@@ -504,41 +717,51 @@ function showTyping(user, on) {
   els.typingIndicator.hidden = false;
   const span = document.createElement('span');
   span.className = 'typing-dots';
-  const label = names.length > 2 ? `${names.slice(0, 2).join('、')} 等 ${names.length} 人` : names.join('、');
+  const names = entries.map((e) => e.name);
+  const text = names.length > 2 ? `${names.slice(0, 2).join('、')} 等 ${names.length} 人` : names.join('、');
   els.typingIndicator.textContent = '';
-  els.typingIndicator.append(`${label} 正在输入`, span);
+  els.typingIndicator.append(`${text} 正在输入`, span);
 }
 
-/* ---------- 在线成员 ---------- */
+/* ---------- 在线成员面板 ---------- */
 
-function renderUsers(users) {
-  state.users = users || [];
-  els.roomSub.textContent = `${state.users.length} 人在线`;
+function renderRoomUsers(users) {
+  state.roomUsers = users || [];
+  els.roomSub.textContent = `${state.roomUsers.length} 人在线`;
   els.usersList.textContent = '';
-  state.users.forEach((user) => {
+  state.roomUsers.forEach((user) => {
     const li = document.createElement('li');
-    li.className = 'user-item';
+    const self = state.me && user.id === state.me.id;
+    li.className = 'user-item' + (self ? '' : ' clickable');
     const avatar = document.createElement('div');
     avatar.className = 'msg-avatar';
-    avatar.style.background = user.color;
+    avatar.style.background = user.color || '#52525b';
     avatar.textContent = firstChar(user.name);
     const name = document.createElement('span');
     name.className = 'user-name';
     name.textContent = user.name;
     li.append(avatar, name);
-    if (state.me && user.name === state.me.name) {
-      const badge = document.createElement('span');
-      badge.className = 'user-badge';
-      badge.textContent = '我';
-      li.appendChild(badge);
+    const badge = document.createElement('span');
+    badge.className = 'user-badge' + (self ? '' : ' dm');
+    badge.textContent = self ? '我' : '私聊';
+    li.appendChild(badge);
+    if (!self) {
+      li.addEventListener('click', () => {
+        closeUsersPanel();
+        startDm(user.id);
+      });
     }
     els.usersList.appendChild(li);
   });
 }
 
-/* ---------- 成员面板 ---------- */
-
 const isMobile = () => matchMedia('(max-width: 899px)').matches;
+
+function closeUsersPanel() {
+  els.usersPanel.classList.remove('open');
+  els.overlay.hidden = true;
+  if (!isMobile()) els.usersPanel.hidden = true;
+}
 
 els.btnUsers.addEventListener('click', () => {
   if (isMobile()) {
@@ -549,10 +772,7 @@ els.btnUsers.addEventListener('click', () => {
   }
 });
 
-els.overlay.addEventListener('click', () => {
-  els.usersPanel.classList.remove('open');
-  els.overlay.hidden = true;
-});
+els.overlay.addEventListener('click', closeUsersPanel);
 
 matchMedia('(max-width: 899px)').addEventListener('change', (event) => {
   if (!event.matches) {
@@ -592,11 +812,11 @@ function updateBell() {
   els.btnBell.classList.toggle('bell-on', state.notify);
 }
 
-function notifyMessage(msg) {
-  if (!state.notify || !state.room) return;
+function notifyMessage(title, body) {
+  if (!state.notify) return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
-  const notification = new Notification(`聊天龟 · ${state.room.name}`, {
-    body: `${msg.user.name}：${msg.text}`,
+  const notification = new Notification(title, {
+    body,
     icon: '/icons/icon-192.png',
     tag: 'turtlechat',
     silent: true,
@@ -650,35 +870,13 @@ window.addEventListener('appinstalled', () => {
   toast('聊天龟已安装到主屏幕 🎉');
 });
 
-/* ---------- 心跳 ---------- */
-
-setInterval(() => {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) sendWs({ type: 'ping' });
-}, 20000);
-
-/* ---------- Service Worker ---------- */
-
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  });
-}
-
 /* ---------- 启动 ---------- */
 
 renderAvatarPicker();
-updateBell();
-
 if (state.savedName) {
-  state.me = { name: state.savedName, color: COLORS[state.colorIdx] };
   els.nickname.value = state.savedName;
-  els.meLine.textContent = `你好，${state.me.name}`;
-  showView('rooms');
-  connect();
-  const lastRoom = localStorage.getItem('tc.room');
-  if (lastRoom) state.pendingRoom = lastRoom;
+  enterApp(state.savedName, COLORS[state.colorIdx]);
 } else {
   showView('login');
   els.nickname.focus();
 }
-

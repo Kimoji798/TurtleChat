@@ -1,5 +1,5 @@
 /* 聊天龟 Service Worker */
-const CACHE = 'turtlechat-v1';
+const CACHE = 'turtlechat-v2';
 const ASSETS = [
   '/',
   '/index.html',
